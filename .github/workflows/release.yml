@@ -1,0 +1,105 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "native/**/*.cs"
+      - "build-native.ps1"
+      - ".github/workflows/release.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build EXE
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          .\build-native.ps1
+
+          $exe = Get-Item -LiteralPath ".\release\AoE2ReplayDesk.exe"
+          if ($exe.Length -lt 1024) {
+            throw "Build output is unexpectedly small: $($exe.Length) bytes"
+          }
+          if ($exe.Length -gt 204800) {
+            throw "Build output exceeds the 200 KiB limit: $($exe.Length) bytes"
+          }
+
+      - name: Create SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash `
+            -LiteralPath ".\release\AoE2ReplayDesk.exe" `
+            -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          "$hash  AoE2ReplayDesk.exe" |
+            Set-Content `
+              -LiteralPath ".\release\AoE2ReplayDesk.exe.sha256" `
+              -Encoding ascii
+
+      - name: Update latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "latest"
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag --force $tag $env:GITHUB_SHA
+          git push origin "refs/tags/$tag" --force
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to update release tag"
+          }
+
+          $notes = @"
+          Windows 单文件自动构建。
+
+          Commit: $env:GITHUB_SHA
+          Workflow: $env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID
+          "@
+
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag `
+              --title "AoE2 Replay Desk ($shortSha)" `
+              --notes $notes `
+              --latest
+          }
+          else {
+            gh release create $tag `
+              --verify-tag `
+              --title "AoE2 Replay Desk ($shortSha)" `
+              --notes $notes `
+              --latest
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create or update release"
+          }
+
+          gh release upload $tag `
+            ".\release\AoE2ReplayDesk.exe" `
+            ".\release\AoE2ReplayDesk.exe.sha256" `
+            --clobber
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to upload release assets"
+          }
